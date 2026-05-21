@@ -70,6 +70,29 @@ docker run -d \
 
 Set `TELEGRAM_API_BASE_URL` if you need to target a different Telegram Bot API endpoint. If unset, the app uses `https://api.telegram.org`.
 
+#### Alert Thresholds
+
+Set these variables to send Telegram alerts only after the same issue/error appears enough times in a rolling window:
+
+```bash
+ERROR_ALERT_THRESHOLD_COUNT=5
+ERROR_ALERT_THRESHOLD_WINDOW_MINUTES=10
+ALERT_STATE_FILE=./data/alert-state.json
+```
+
+If `ERROR_ALERT_THRESHOLD_COUNT` or `ERROR_ALERT_THRESHOLD_WINDOW_MINUTES` is unset, invalid, or `0`, alerts are sent immediately as before.
+
+Threshold state is stored in `ALERT_STATE_FILE`. For Docker, mount the data directory so counts survive container restarts:
+
+```bash
+docker run -d \
+  -p 6500:6500 \
+  -v "$PWD/data:/etc/sentry-telegram-webhook/data" \
+  -e ERROR_ALERT_THRESHOLD_COUNT="5" \
+  -e ERROR_ALERT_THRESHOLD_WINDOW_MINUTES="10" \
+  sentry-telegram-webhook
+```
+
 #### Docker Smoke Test
 
 After the container is running, you can simulate a signed Sentry webhook from inside it with:

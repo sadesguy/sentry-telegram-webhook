@@ -12,4 +12,6 @@ services:
         required: false
     ports:
       - "${DOCKER_HTTP_IP:-127.0.0.1}:${DOCKER_HTTP_PORT:-6500}:${DOCKER_HTTP_PORT:-6500}"
+    volumes:
+      - ./data:/etc/sentry-telegram-webhook/data
     restart: unless-stopped

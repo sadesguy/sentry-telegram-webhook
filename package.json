@@ -10,7 +10,8 @@
         "build": "tsc",
         "start": "node ./dist/main.js",
         "lint": "biome check .",
-        "lint:fix": "biome check --unsafe --fix"
+        "lint:fix": "biome check --unsafe --fix",
+        "test": "npm run build && node --test dist/*.test.js"
     },
     "dependencies": {
         "@hono/node-server": "^1.13.3",

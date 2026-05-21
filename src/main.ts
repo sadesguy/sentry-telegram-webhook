@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { pinoLogger } from "hono-pino";
 import { type Logger, pino } from "pino";
 import { ZodError } from "zod";
+import { PersistentAlertThresholdStore, resolveErrorAlertThresholdConfig } from "./alert-threshold.js";
 import { issueAlertSchema, metricAlertSchema } from "./schemas.js";
 import { resolveProjectName } from "./sentry.js";
 import { editMessage, sendMessage } from "./telegram.js";
@@ -34,6 +35,7 @@ type GroupedWebhookMessage = {
     sentryHookResource: string;
     action: string;
     bodyMessage: string;
+    occurrenceCount?: number;
 };
 
 const groupedWebhookCounterEntries = new Map<string, GroupedWebhookCounterEntry>();
@@ -480,11 +482,11 @@ function createFallbackGroupedWebhookMessage(
         asString(data?.web_url) ??
             asString(issue?.web_url) ??
             asString(issue?.permalink) ??
-        asString(event?.web_url) ??
-        asString(event?.url) ??
-        asString(comment?.web_url) ??
-        asString(error?.web_url) ??
-        asString(error?.url),
+            asString(event?.web_url) ??
+            asString(event?.url) ??
+            asString(comment?.web_url) ??
+            asString(error?.web_url) ??
+            asString(error?.url),
     );
     const title =
         asString(data?.description_title) ??
@@ -574,7 +576,10 @@ const configuration = {
     selfSentryRelease: process.env.SELF_SENTRY_RELEASE,
     selfSentryTracesSampleRate: resolveSentryTraceSampleRate(process.env.SELF_SENTRY_TRACES_SAMPLE_RATE, logger),
     selfSentryDebug: process.env.SELF_SENTRY_DEBUG === "true",
+    errorAlertThreshold: resolveErrorAlertThresholdConfig(process.env),
 };
+
+const alertThresholdStore = new PersistentAlertThresholdStore(configuration.errorAlertThreshold);
 
 function buildGroupedWebhookCounterMessage(bodyMessage: string, count: number): string {
     return `${bodyMessage}\nCount: ${count}`;
@@ -597,7 +602,7 @@ async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage
         sentryHookResource: groupedMessage.sentryHookResource,
         action: groupedMessage.action,
         bodyMessage: groupedMessage.bodyMessage,
-        count: (existingEntry?.count ?? 0) + 1,
+        count: Math.max((existingEntry?.count ?? 0) + 1, groupedMessage.occurrenceCount ?? 0),
         messageId: existingEntry?.messageId,
         updatedAt: now,
     };
@@ -1188,7 +1193,30 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
         groupedMessage ??
         createFallbackGroupedWebhookMessage(sentryHookResource, action, requestBody, configuration.timeZone);
 
-    scheduleGroupedWebhookMessageUpdate(nextGroupedMessage);
+    const thresholdDecision = await alertThresholdStore.recordOccurrence(nextGroupedMessage.entryKey);
+    if (thresholdDecision.enabled && !thresholdDecision.shouldAlert) {
+        c.get("logger").info({
+            msg: "suppressing grouped webhook message below alert threshold",
+            sentryHookResource,
+            action,
+            requestId,
+            entryKey: nextGroupedMessage.entryKey,
+            count: thresholdDecision.count,
+            thresholdCount: thresholdDecision.thresholdCount,
+            windowMs: thresholdDecision.windowMs,
+        });
+
+        return c.json({ message: "suppressed below alert threshold" }, 200);
+    }
+
+    scheduleGroupedWebhookMessageUpdate(
+        thresholdDecision.enabled
+            ? {
+                  ...nextGroupedMessage,
+                  occurrenceCount: thresholdDecision.count,
+              }
+            : nextGroupedMessage,
+    );
 
     c.get("logger").debug({
         msg: "scheduled grouped webhook message update",
@@ -1196,6 +1224,7 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
         action,
         requestId,
         entryKey: nextGroupedMessage.entryKey,
+        count: thresholdDecision.count,
     });
 
     return c.json({ message: "ok" }, 200);

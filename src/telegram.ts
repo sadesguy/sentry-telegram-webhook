@@ -122,7 +122,9 @@ function getTelegramFailureHint(response: TelegramHttpResponse, apiBaseUrl: stri
     const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader.join(", ") : contentTypeHeader;
     const normalizedContentType = contentType?.toLowerCase();
     const isHtmlResponse =
-        normalizedContentType?.includes("text/html") === true || responseBody.startsWith("<!doctype html") || responseBody.startsWith("<html");
+        normalizedContentType?.includes("text/html") === true ||
+        responseBody.startsWith("<!doctype html") ||
+        responseBody.startsWith("<html");
 
     if (response.status === 403 && isHtmlResponse && apiBaseUrl !== DEFAULT_TELEGRAM_API_BASE_URL) {
         return "received an HTML 403 from the configured Telegram API endpoint; check reverse-proxy access rules for the container network or switch TELEGRAM_API_BASE_URL to https://api.telegram.org";
