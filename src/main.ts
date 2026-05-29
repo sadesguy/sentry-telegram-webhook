@@ -9,6 +9,11 @@ import { ZodError } from "zod";
 import { PersistentAlertThresholdStore, resolveErrorAlertThresholdConfig } from "./alert-threshold.js";
 import { issueAlertSchema, metricAlertSchema } from "./schemas.js";
 import { resolveProjectName } from "./sentry.js";
+import {
+    FixedWindowUpdateAccumulator,
+    TelegramRequestLimiter,
+    resolveTelegramUpdateTimerConfig,
+} from "./telegram-update-scheduler.js";
 import { editMessage, sendMessage } from "./telegram.js";
 
 const DEFAULT_TIME_ZONE = "Asia/Jakarta";
@@ -39,7 +44,6 @@ type GroupedWebhookMessage = {
 };
 
 const groupedWebhookCounterEntries = new Map<string, GroupedWebhookCounterEntry>();
-const groupedWebhookUpdateQueue = new Map<string, Promise<void>>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null;
@@ -577,9 +581,30 @@ const configuration = {
     selfSentryTracesSampleRate: resolveSentryTraceSampleRate(process.env.SELF_SENTRY_TRACES_SAMPLE_RATE, logger),
     selfSentryDebug: process.env.SELF_SENTRY_DEBUG === "true",
     errorAlertThreshold: resolveErrorAlertThresholdConfig(process.env),
+    telegramUpdateTimer: resolveTelegramUpdateTimerConfig(process.env),
 };
 
 const alertThresholdStore = new PersistentAlertThresholdStore(configuration.errorAlertThreshold);
+const telegramRequestLimiter = new TelegramRequestLimiter({
+    minIntervalMs: configuration.telegramUpdateTimer.minRequestIntervalMs,
+});
+const groupedWebhookUpdateAccumulator = new FixedWindowUpdateAccumulator<GroupedWebhookMessage>({
+    windowMs: configuration.telegramUpdateTimer.updateDebounceMs,
+    onFlush: upsertGroupedWebhookMessage,
+    onError: (error, entryKey) => {
+        SentryNode.captureException(error, {
+            tags: {
+                source: "telegram.groupedWebhookUpdateAccumulator",
+                entryKey,
+            },
+        });
+        logger.error({
+            msg: "failed to flush grouped webhook update timer",
+            error: serializeError(error),
+            entryKey,
+        });
+    },
+});
 
 function buildGroupedWebhookCounterMessage(bodyMessage: string, count: number): string {
     return `${bodyMessage}\nCount: ${count}`;
@@ -593,7 +618,7 @@ function clearExpiredGroupedWebhookEntries(now = Date.now()): void {
     }
 }
 
-async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage): Promise<void> {
+function accumulateGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage): GroupedWebhookMessage {
     const now = Date.now();
     clearExpiredGroupedWebhookEntries(now);
 
@@ -608,50 +633,69 @@ async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage
     };
     groupedWebhookCounterEntries.set(groupedMessage.entryKey, nextEntry);
 
-    const message = buildGroupedWebhookCounterMessage(nextEntry.bodyMessage, nextEntry.count);
+    return {
+        ...groupedMessage,
+        occurrenceCount: nextEntry.count,
+    };
+}
 
+async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage): Promise<void> {
     try {
-        if (nextEntry.messageId !== undefined) {
-            const edited = await editMessage(configuration.telegramBotToken, {
-                apiBaseUrl: configuration.telegramApiBaseUrl,
-                chatId: configuration.telegramGroupId,
-                messageId: nextEntry.messageId,
-                message,
-                parseMode: "HTML",
-                disableLinkPreview: true,
-                logger,
-            });
+        await telegramRequestLimiter.run(async () => {
+            const existingEntry = groupedWebhookCounterEntries.get(groupedMessage.entryKey);
+            const messageId = existingEntry?.messageId;
+            const count = groupedMessage.occurrenceCount ?? existingEntry?.count ?? 1;
+            const message = buildGroupedWebhookCounterMessage(groupedMessage.bodyMessage, count);
 
-            if (edited) {
+            if (messageId !== undefined) {
+                const edited = await editMessage(configuration.telegramBotToken, {
+                    apiBaseUrl: configuration.telegramApiBaseUrl,
+                    chatId: configuration.telegramGroupId,
+                    messageId,
+                    message,
+                    parseMode: "HTML",
+                    disableLinkPreview: true,
+                    logger,
+                });
+
+                if (edited) {
+                    return;
+                }
+
+                logger.warn({
+                    msg: "failed to edit existing grouped webhook message, skipping resend to avoid duplicate alerts",
+                    sentryHookResource: groupedMessage.sentryHookResource,
+                    action: groupedMessage.action,
+                    entryKey: groupedMessage.entryKey,
+                    messageId,
+                });
                 return;
             }
 
-            logger.warn({
-                msg: "failed to edit existing grouped webhook message, skipping resend to avoid duplicate alerts",
-                sentryHookResource: groupedMessage.sentryHookResource,
-                action: groupedMessage.action,
-                entryKey: groupedMessage.entryKey,
-                messageId: nextEntry.messageId,
+            const sentMessageIds = await sendMessage(configuration.telegramBotToken, {
+                apiBaseUrl: configuration.telegramApiBaseUrl,
+                chatId: configuration.telegramGroupId,
+                topicId: configuration.telegramTopicId,
+                message,
+                parseMode: "HTML",
+                disableLinkPreview: true,
+                protectContent: configuration.protectMessageContent,
+                logger,
             });
-            return;
-        }
 
-        const sentMessageIds = await sendMessage(configuration.telegramBotToken, {
-            apiBaseUrl: configuration.telegramApiBaseUrl,
-            chatId: configuration.telegramGroupId,
-            topicId: configuration.telegramTopicId,
-            message,
-            parseMode: "HTML",
-            disableLinkPreview: true,
-            protectContent: configuration.protectMessageContent,
-            logger,
+            const firstMessageId = sentMessageIds.at(0);
+            if (firstMessageId !== undefined) {
+                const latestEntry = groupedWebhookCounterEntries.get(groupedMessage.entryKey);
+                groupedWebhookCounterEntries.set(groupedMessage.entryKey, {
+                    sentryHookResource: latestEntry?.sentryHookResource ?? groupedMessage.sentryHookResource,
+                    action: latestEntry?.action ?? groupedMessage.action,
+                    bodyMessage: latestEntry?.bodyMessage ?? groupedMessage.bodyMessage,
+                    count: Math.max(latestEntry?.count ?? 0, count),
+                    messageId: firstMessageId,
+                    updatedAt: latestEntry?.updatedAt ?? Date.now(),
+                });
+            }
         });
-
-        const firstMessageId = sentMessageIds.at(0);
-        if (firstMessageId !== undefined) {
-            nextEntry.messageId = firstMessageId;
-            groupedWebhookCounterEntries.set(groupedMessage.entryKey, nextEntry);
-        }
     } catch (error) {
         SentryNode.captureException(error, {
             tags: {
@@ -671,18 +715,8 @@ async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage
 }
 
 function scheduleGroupedWebhookMessageUpdate(groupedMessage: GroupedWebhookMessage): void {
-    const previousTask = groupedWebhookUpdateQueue.get(groupedMessage.entryKey) ?? Promise.resolve();
-
-    const nextTask = previousTask
-        .catch(() => undefined)
-        .then(() => upsertGroupedWebhookMessage(groupedMessage))
-        .finally(() => {
-            if (groupedWebhookUpdateQueue.get(groupedMessage.entryKey) === nextTask) {
-                groupedWebhookUpdateQueue.delete(groupedMessage.entryKey);
-            }
-        });
-
-    groupedWebhookUpdateQueue.set(groupedMessage.entryKey, nextTask);
+    const accumulatedMessage = accumulateGroupedWebhookMessage(groupedMessage);
+    groupedWebhookUpdateAccumulator.schedule(groupedMessage.entryKey, accumulatedMessage);
 }
 
 if (configuration.selfSentryDsn !== "") {

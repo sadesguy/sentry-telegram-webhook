@@ -70,6 +70,19 @@ docker run -d \
 
 Set `TELEGRAM_API_BASE_URL` if you need to target a different Telegram Bot API endpoint. If unset, the app uses `https://api.telegram.org`.
 
+#### Telegram Update Timer
+
+Set these variables to accumulate grouped events before Telegram API calls and space requests globally:
+
+```bash
+TELEGRAM_UPDATE_DEBOUNCE_MS=5000
+TELEGRAM_MIN_REQUEST_INTERVAL_MS=1000
+```
+
+`TELEGRAM_UPDATE_DEBOUNCE_MS` starts when the first grouped event arrives. New events for the same group are accumulated without resetting the timer. When the timer ends, the app sends or edits one Telegram message with the accumulated count.
+
+`TELEGRAM_MIN_REQUEST_INTERVAL_MS` spaces actual Telegram send/edit requests across all groups. If either value is unset or invalid, it defaults to `0` and preserves immediate behavior.
+
 #### Alert Thresholds
 
 Set these variables to send Telegram alerts only after the same issue/error appears enough times in a rolling window:
