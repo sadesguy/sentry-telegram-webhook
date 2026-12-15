@@ -70,6 +70,17 @@ docker run -d \
 
 Set `TELEGRAM_API_BASE_URL` if you need to target a different Telegram Bot API endpoint. If unset, the app uses `https://api.telegram.org`.
 
+#### Telegram Topics by Sentry Environment
+
+With Docker Compose, add the topic mapping to `.env` next to `docker-compose.yml`.
+
+```dotenv
+TELEGRAM_TOPICS_BY_ENV='{"production":87,"staging":42}'
+TELEGRAM_TOPIC_ID=99
+```
+
+Use the exact Sentry environment names as keys and replace the sample IDs with your Telegram topic IDs. Alerts with an unmapped or missing environment go to `TELEGRAM_TOPIC_ID`. If it is empty, the bot sends those alerts to the General topic in a forum supergroup.
+
 #### Telegram Update Timer
 
 Set these variables to accumulate grouped events before Telegram API calls and space requests globally:

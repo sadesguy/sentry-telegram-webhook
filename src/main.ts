@@ -40,6 +40,7 @@ type GroupedWebhookMessage = {
     sentryHookResource: string;
     action: string;
     bodyMessage: string;
+    topicId?: number;
     occurrenceCount?: number;
 };
 
@@ -250,6 +251,41 @@ function extractEnvironment(tags: unknown): string | undefined {
         }
     }
 
+    return undefined;
+}
+
+function parseTelegramTopicsByEnv(raw: string | undefined): Map<string, number> {
+    const value: unknown = JSON.parse(raw?.trim() || "{}");
+    const topics = asRecord(value);
+    if (topics === undefined || Array.isArray(topics)) {
+        throw new Error("TELEGRAM_TOPICS_BY_ENV must be a JSON object");
+    }
+
+    const result = new Map<string, number>();
+    for (const [environment, topicId] of Object.entries(topics)) {
+        if (typeof topicId !== "number" || !Number.isSafeInteger(topicId) || topicId < 1) {
+            throw new Error(`Invalid Telegram topic ID for environment ${environment}`);
+        }
+        result.set(environment, topicId);
+    }
+    return result;
+}
+
+function extractWebhookEnvironment(data: Record<string, unknown> | undefined): string | undefined {
+    const metric = asRecord(data?.metric_alert);
+    const metricEnvironment = asString(asRecord(metric?.alert_rule)?.environment);
+    if (metricEnvironment !== undefined) {
+        return metricEnvironment;
+    }
+
+    const error = asRecord(data?.error);
+    for (const value of [data?.event, error, data?.issue, error?.issue, data]) {
+        const payload = asRecord(value);
+        const environment = asString(payload?.environment) ?? extractEnvironment(payload?.tags);
+        if (environment !== undefined) {
+            return environment;
+        }
+    }
     return undefined;
 }
 
@@ -566,6 +602,7 @@ const configuration = {
     telegramApiBaseUrl: resolveTelegramApiBaseUrl(process.env.TELEGRAM_API_BASE_URL, logger),
     telegramGroupId: Number.parseInt(process.env.TELEGRAM_GROUP_ID ?? ""),
     telegramTopicId: process.env.TELEGRAM_TOPIC_ID ? Number.parseInt(process.env.TELEGRAM_TOPIC_ID) : undefined,
+    telegramTopicsByEnv: parseTelegramTopicsByEnv(process.env.TELEGRAM_TOPICS_BY_ENV),
     protectMessageContent: process.env.PROTECT_MESSAGE_CONTENT === "true",
     logger,
     sentryUrl: process.env.SENTRY_URL,
@@ -675,7 +712,7 @@ async function upsertGroupedWebhookMessage(groupedMessage: GroupedWebhookMessage
             const sentMessageIds = await sendMessage(configuration.telegramBotToken, {
                 apiBaseUrl: configuration.telegramApiBaseUrl,
                 chatId: configuration.telegramGroupId,
-                topicId: configuration.telegramTopicId,
+                topicId: groupedMessage.topicId,
                 message,
                 parseMode: "HTML",
                 disableLinkPreview: true,
@@ -828,6 +865,7 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
         return c.json({ message: "ignored archived issue related webhook" }, 200);
     }
 
+    const environment = extractWebhookEnvironment(asRecord(requestBodyRecord?.data));
     let groupedMessage: GroupedWebhookMessage | null = null;
 
     switch (sentryHookResource) {
@@ -850,7 +888,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     eventAlertMessage += `\n${event.project} (${escapeHtml(event.platform)})`;
                 }
 
-                const environment = extractEnvironment(event.tags);
                 if (environment !== undefined) {
                     eventAlertMessage += "\n<b>Environment:</b> " + escapeHtml(environment);
                 }
@@ -895,7 +932,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                         eventAlertMessage += `\n${escapeHtml(projectSlug)}${projectPlatform ? ` (${escapeHtml(projectPlatform)})` : ""}`;
                     }
 
-                    const environment = extractEnvironment(eventPayload.tags);
                     if (environment !== undefined) {
                         eventAlertMessage += "\n<b>Environment:</b> " + escapeHtml(environment);
                     }
@@ -1019,7 +1055,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     asString(asRecord(issuePayload.project)?.name);
                 const level = asString(issuePayload.level);
                 const status = asString(issuePayload.status);
-                const environment = asString(issuePayload.environment) ?? extractEnvironment(issuePayload.tags);
                 const detailUrl =
                     asString(issuePayload.web_url) ??
                     asString(issuePayload.permalink) ??
@@ -1133,10 +1168,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     asString(issuePayload?.web_url) ??
                     asString(issuePayload?.permalink) ??
                     normalizeIssueDetailUrl(rawDetailUrl);
-                const environment =
-                    asString(errorPayload.environment) ??
-                    asString(issuePayload?.environment) ??
-                    extractEnvironment(errorPayload.tags ?? issuePayload?.tags ?? data?.tags);
                 const serverName =
                     asString(errorPayload.server_name) ??
                     asString(errorPayload.serverName) ??
@@ -1223,9 +1254,18 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
         }
     }
 
-    const nextGroupedMessage =
+    const baseMessage =
         groupedMessage ??
         createFallbackGroupedWebhookMessage(sentryHookResource, action, requestBody, configuration.timeZone);
+    const topicId = environment === undefined ? undefined : configuration.telegramTopicsByEnv.get(environment);
+    const nextGroupedMessage: GroupedWebhookMessage = {
+        ...baseMessage,
+        entryKey:
+            configuration.telegramTopicsByEnv.size > 0
+                ? JSON.stringify([baseMessage.entryKey, environment ?? null])
+                : baseMessage.entryKey,
+        topicId: topicId ?? configuration.telegramTopicId,
+    };
 
     const thresholdDecision = await alertThresholdStore.recordOccurrence(nextGroupedMessage.entryKey);
     if (thresholdDecision.enabled && !thresholdDecision.shouldAlert) {
