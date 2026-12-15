@@ -865,6 +865,7 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
         return c.json({ message: "ignored archived issue related webhook" }, 200);
     }
 
+    const environment = extractWebhookEnvironment(asRecord(requestBodyRecord?.data));
     let groupedMessage: GroupedWebhookMessage | null = null;
 
     switch (sentryHookResource) {
@@ -887,7 +888,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     eventAlertMessage += `\n${event.project} (${escapeHtml(event.platform)})`;
                 }
 
-                const environment = extractEnvironment(event.tags);
                 if (environment !== undefined) {
                     eventAlertMessage += "\n<b>Environment:</b> " + escapeHtml(environment);
                 }
@@ -932,7 +932,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                         eventAlertMessage += `\n${escapeHtml(projectSlug)}${projectPlatform ? ` (${escapeHtml(projectPlatform)})` : ""}`;
                     }
 
-                    const environment = extractEnvironment(eventPayload.tags);
                     if (environment !== undefined) {
                         eventAlertMessage += "\n<b>Environment:</b> " + escapeHtml(environment);
                     }
@@ -1056,7 +1055,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     asString(asRecord(issuePayload.project)?.name);
                 const level = asString(issuePayload.level);
                 const status = asString(issuePayload.status);
-                const environment = asString(issuePayload.environment) ?? extractEnvironment(issuePayload.tags);
                 const detailUrl =
                     asString(issuePayload.web_url) ??
                     asString(issuePayload.permalink) ??
@@ -1170,10 +1168,6 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
                     asString(issuePayload?.web_url) ??
                     asString(issuePayload?.permalink) ??
                     normalizeIssueDetailUrl(rawDetailUrl);
-                const environment =
-                    asString(errorPayload.environment) ??
-                    asString(issuePayload?.environment) ??
-                    extractEnvironment(errorPayload.tags ?? issuePayload?.tags ?? data?.tags);
                 const serverName =
                     asString(errorPayload.server_name) ??
                     asString(errorPayload.serverName) ??
@@ -1263,13 +1257,12 @@ app.post("/sentry/webhook", pinoLogger({ pino: logger }), async (c) => {
     const baseMessage =
         groupedMessage ??
         createFallbackGroupedWebhookMessage(sentryHookResource, action, requestBody, configuration.timeZone);
-    const environment = extractWebhookEnvironment(asRecord(requestBodyRecord?.data));
     const topicId = environment === undefined ? undefined : configuration.telegramTopicsByEnv.get(environment);
     const nextGroupedMessage: GroupedWebhookMessage = {
         ...baseMessage,
         entryKey:
-            configuration.telegramTopicsByEnv.size > 0 && environment !== undefined
-                ? JSON.stringify([baseMessage.entryKey, environment])
+            configuration.telegramTopicsByEnv.size > 0
+                ? JSON.stringify([baseMessage.entryKey, environment ?? null])
                 : baseMessage.entryKey,
         topicId: topicId ?? configuration.telegramTopicId,
     };
